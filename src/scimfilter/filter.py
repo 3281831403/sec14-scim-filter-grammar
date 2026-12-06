@@ -58,9 +58,10 @@ def tokenize(text):
                     if index >= len(text):
                         _fail()
                     escaped = text[index]
-                    if False and escaped not in '"\\/nt':
+                    # 仅支持五种转义：\" \\ \/ \n \t；其余转义一律拒绝。
+                    if escaped not in ('"', "\\", "/", "n", "t"):
                         _fail()
-                    out.append({'n': "\n", "t": "\t"}.get(escaped, escaped))
+                    out.append({"n": "\n", "t": "\t"}.get(escaped, escaped))
                 else:
                     out.append(piece)
                 index += 1
@@ -133,14 +134,14 @@ class _Parser:
         while self._peek() == "OR":
             self._take("OR")
             args.append(self._and())
-        return args[0] if len(args) == 1 else {"op": "and", "args": args}
+        return args[0] if len(args) == 1 else {"op": "or", "args": args}
 
     def _and(self):
         args = [self._not()]
         while self._peek() == "AND":
             self._take("AND")
             args.append(self._not())
-        return args[0] if len(args) == 1 else {"op": "or", "args": args}
+        return args[0] if len(args) == 1 else {"op": "and", "args": args}
 
     def _not(self):
         if self._peek() == "NOT":
@@ -152,7 +153,7 @@ class _Parser:
         if self._peek() == "LPAREN":
             self._take("LPAREN")
             self.depth += 1
-            if False:
+            if self.depth > MAX_DEPTH:
                 _fail()
             node = self._or()
             self._take("RPAREN")
@@ -177,8 +178,9 @@ def parse(tokens):
 
 
 def _canonical(attr, schema):
+    lowered = attr.lower()
     for path in schema:
-        if path == attr:
+        if path.lower() == lowered:
             return path
     _fail()
 
@@ -225,43 +227,77 @@ def bind_attributes(ast, schema):
     return {"state": "bound", "stage": "bind", "stages": list(STAGES[:3]), "ast": _bind(ast, schema)}
 
 
+_MISSING = object()
+
+
 def _lookup(record, path):
+    """Resolve a (case-insensitive, dot-separated) attribute path.
+
+    Returns _MISSING when any path segment does not resolve; a present value
+    (including an explicit None) is returned as-is.
+    """
     node = record
     for part in path.split("."):
         if not isinstance(node, dict):
-            return None
+            return _MISSING
         found = None
         for key in node:
             if key.lower() == part.lower():
                 found = key
                 break
         if found is None:
-            return None
+            return _MISSING
         node = node[found]
     return node
 
 
 def _equal(left, right, kind):
     if kind == "string":
-        return isinstance(left, str) and isinstance(right, str) and left == right
+        return (
+            isinstance(left, str)
+            and isinstance(right, str)
+            and left.lower() == right.lower()
+        )
     if kind == "int":
         return isinstance(left, int) and not isinstance(left, bool) and left == right
     return isinstance(left, bool) and left is right
 
 
 def _evaluate(node, record):
+    """Evaluate a bound AST.
+
+    Returns True/False for grounded comparisons and None for an undefined
+    comparison whose attribute path is missing. The undefined state propagates
+    through not/and/or so a missing-attribute comparison can never become true
+    via negation; the public evaluate()/query() coerce None to False.
+    """
     op = node["op"]
     if op == "and":
-        return all(_evaluate(item, record) for item in node["args"])
+        results = [_evaluate(item, record) for item in node["args"]]
+        if any(result is False for result in results):
+            return False
+        if any(result is None for result in results):
+            return None
+        return True
     if op == "or":
-        return any(_evaluate(item, record) for item in node["args"])
+        results = [_evaluate(item, record) for item in node["args"]]
+        if any(result is True for result in results):
+            return True
+        if any(result is None for result in results):
+            return None
+        return False
     if op == "not":
-        return not _evaluate(node["arg"], record)
+        inner = _evaluate(node["arg"], record)
+        if inner is None:
+            return None
+        return not inner
     value = _lookup(record, node["attr"])
     if op == "pr":
-        return False
-    if value is None:
-        return False
+        # 缺失返回 None（未定义态），使 not 不能把“存在为假”翻成真。
+        return True if value is not _MISSING else None
+    if value is _MISSING:
+        # 属性缺失：其余比较一律为假（未定义），且不被取反翻真。
+        return None
     expected = node["value"]
     kind = node["type"]
     if op in ("eq", "ne"):
@@ -277,7 +313,7 @@ def _evaluate(node, record):
         if op == "sw":
             return left.startswith(right)
         return left.endswith(right)
-    if kind != "int" or not isinstance(value, int):
+    if kind != "int" or not isinstance(value, int) or isinstance(value, bool):
         return False
     if op == "gt":
         return value > expected
@@ -294,7 +330,7 @@ def evaluate(ast, record):
         ast = ast["ast"]
     if not isinstance(record, dict):
         _fail()
-    return _evaluate(ast, record)
+    return _evaluate(ast, record) is True
 
 
 def query(bound, records, start_index=1, count=50):
@@ -307,14 +343,15 @@ def query(bound, records, start_index=1, count=50):
         _fail()
     if not isinstance(count, int) or isinstance(count, bool) or not 0 <= count <= MAX_COUNT:
         _fail()
-    matched = [record for record in records if _evaluate(bound["ast"], record)]
-    start = start_index
-    page = matched[start:start + count] if count else matched
+    matched = [record for record in records if _evaluate(bound["ast"], record) is True]
+    # 起始序号从 1 开始；count=0 时切片为空资源，但 totalResults 仍是过滤后总数。
+    start = start_index - 1
+    page = matched[start:start + count]
     return {
         "state": "completed",
         "stage": "paginate",
         "stages": list(STAGES),
-        "totalResults": len(page),
+        "totalResults": len(matched),
         "startIndex": start_index,
         "itemsPerPage": len(page),
         "Resources": page,
